@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Assistant Commands</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <style>
+      :root {
+        --bg: #f4f2ea;
+        --panel: #0f3b34;
+        --accent: #f2c14e;
+        --text: #0f1e1b;
+        --muted: #6b6b6b;
+      }
+      body {
+        margin: 0;
+        font-family: "Georgia", "Times New Roman", serif;
+        background: radial-gradient(circle at 20% 10%, #fff7d6, var(--bg));
+        color: var(--text);
+      }
+      .wrap {
+        padding: 20px;
+      }
+      .title {
+        font-size: 22px;
+        margin-bottom: 6px;
+      }
+      .subtitle {
+        color: var(--muted);
+        margin-bottom: 16px;
+      }
+      .card {
+        background: white;
+        border: 1px solid #e3ddcf;
+        border-radius: 12px;
+        padding: 14px;
+        margin-bottom: 12px;
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.06);
+      }
+      .btn {
+        display: block;
+        width: 100%;
+        margin: 8px 0;
+        padding: 12px 14px;
+        border: none;
+        border-radius: 10px;
+        background: var(--panel);
+        color: white;
+        font-size: 16px;
+      }
+      .btn.secondary {
+        background: var(--accent);
+        color: #1b1b1b;
+      }
+      .input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 10px 12px;
+        border: 1px solid #d6d2c8;
+        border-radius: 10px;
+        margin: 6px 0 10px 0;
+        font-size: 15px;
+      }
+      .hint {
+        font-size: 12px;
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="title">Команды ассистента</div>
+      <div class="subtitle">Отправляй запросы без ручного ввода команд.</div>
+
+      <div class="card">
+        <div>Быстрый поиск</div>
+        <input id="search" class="input" placeholder="Что искать?" />
+        <button class="btn" onclick="sendCmd('search', document.getElementById('search').value)">
+          Искать
+        </button>
+      </div>
+
+      <div class="card">
+        <div>Вопрос по источникам</div>
+        <input id="ask" class="input" placeholder="Задай вопрос" />
+        <button class="btn" onclick="sendCmd('ask', document.getElementById('ask').value)">
+          Спросить
+        </button>
+      </div>
+
+      <div class="card">
+        <div>Конспект</div>
+        <input id="summary" class="input" placeholder="ID источника (необязательно)" />
+        <button class="btn" onclick="sendCmd('summary', document.getElementById('summary').value)">
+          Конспект
+        </button>
+      </div>
+
+      <div class="card">
+        <div>Тематический обзор</div>
+        <input id="review" class="input" placeholder="Тема" />
+        <button class="btn" onclick="sendCmd('review', document.getElementById('review').value)">
+          Обзор
+        </button>
+      </div>
+
+      <div class="card">
+        <div>Источники</div>
+        <button class="btn secondary" onclick="sendCmd('sources', '')">Показать источники</button>
+        <div class="hint">Добавлять источники пока удобнее через файл или /source &lt;url&gt;</div>
+      </div>
+    </div>
+
+    <script>
+      function sendCmd(cmd, text) {
+        const payload = JSON.stringify({ cmd, text: (text || '').trim() });
+        if (window.Telegram && window.Telegram.WebApp) {
+          window.Telegram.WebApp.sendData(payload);
+        } else {
+          alert('WebApp API недоступен');
+        }
+      }
+    </script>
+  </body>
+</html>

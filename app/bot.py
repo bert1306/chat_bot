@@ -5,6 +5,7 @@ import os
 from typing import Any, Dict, Optional, Tuple, List
 
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, MenuButtonWebApp, WebAppInfo
 from aiogram.filters import Command
 
 from app.config import load_settings
@@ -28,6 +29,8 @@ from app.sources import extract_text_from_file, chunk_text, is_supported_source,
 from app.vector_store import VectorStore
 from app.search import format_results
 from app.bot_utils import parse_command_arg, split_long_text
+from app.intent import is_help_request, is_question
+from app.nlp_commands import parse_natural_command
 
 
 def _extract_file_meta(message: types.Message) -> Dict[str, Any]:
@@ -143,6 +146,38 @@ async def _summarize_source(
     return f"{answer}\n\nИсточники: {citations}"
 
 
+def _file_brief(file_meta: Dict[str, Any]) -> str:
+    if not file_meta:
+        return ""
+    name = file_meta.get("file_name") or file_meta.get("file_unique_id") or "файл"
+    ftype = file_meta.get("type") or "file"
+    size = file_meta.get("file_size")
+    if size:
+        size_kb = max(1, int(size / 1024))
+        return f"{name} ({ftype}, ~{size_kb} KB)"
+    return f"{name} ({ftype})"
+
+
+async def _summarize_note(text: str, model: str, base_url: str) -> Optional[str]:
+    if not text or len(text) < 400:
+        return None
+    snippet = text[:4000]
+    system = (
+        "Ты личный ассистент. Дай краткую выжимку в 2-4 пункта. "
+        "Пиши по-русски, без лишних слов. Не упоминай, что ты модель."
+    )
+    prompt = f"Текст:\n{snippet}\n\nСделай выжимку:"
+    try:
+        return await ollama_generate(
+            model=model,
+            prompt=prompt,
+            system=system,
+            base_url=base_url,
+        )
+    except LLMError:
+        return None
+
+
 async def main() -> None:
     logging.basicConfig(level=logging.INFO)
     settings = load_settings()
@@ -150,27 +185,53 @@ async def main() -> None:
     await init_db(settings.db_path)
 
     bot = Bot(token=settings.bot_token)
+    if settings.mini_app_url:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Команды",
+                    web_app=WebAppInfo(url=settings.mini_app_url),
+                )
+            )
+        except Exception:
+            pass
     vector_store = VectorStore(settings.embeddings_dir, settings.embeddings_model)
     dp = Dispatcher()
 
     @dp.message(Command("start"))
     async def cmd_start(message: types.Message) -> None:
+        kb = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="Старт")]],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+            input_field_placeholder="Нажми Старт",
+        )
         await message.answer(
             "Я сохраняю любую информацию и умею быстрый поиск. "
             "Отправь текст, ссылку, пересланное сообщение или файл. "
             "Поиск: /search <запрос>. "
             "Источник: /source с файлом. "
-            "Вопрос: /ask <вопрос>."
+            "Вопрос: /ask <вопрос>.",
+            reply_markup=kb,
         )
+
+    @dp.message(F.text == "Старт")
+    async def cmd_start_button(message: types.Message) -> None:
+        await message.answer(
+            "Готов. Можешь отправлять информацию или команды.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
+    async def do_search(message: types.Message, query: str) -> None:
+        rows = await search_items(settings.db_path, query, limit=10)
+        await message.answer(format_results(rows))
 
     @dp.message(Command("search"))
     async def cmd_search(message: types.Message) -> None:
         query = parse_command_arg(message.text or "", "search")
-        rows = await search_items(settings.db_path, query, limit=10)
-        await message.answer(format_results(rows))
+        await do_search(message, query)
 
-    @dp.message(Command("sources"))
-    async def cmd_sources(message: types.Message) -> None:
+    async def do_sources(message: types.Message) -> None:
         rows = await list_sources(settings.db_path, message.chat.id, limit=10)
         if not rows:
             await message.answer("Пока нет источников.")
@@ -180,50 +241,57 @@ async def main() -> None:
             lines.append(f"#{r['id']} {r['name']} ({r['source_type']})")
         await message.answer("\n".join(lines))
 
+    @dp.message(Command("sources"))
+    async def cmd_sources(message: types.Message) -> None:
+        await do_sources(message)
+
+    async def do_source_url(message: types.Message, url_arg: str) -> None:
+        await message.answer("Скачиваю страницу и строю конспект...")
+        try:
+            text, meta = await fetch_and_extract_url(url_arg)
+            chunks = chunk_text(text)
+            source_id = await insert_source(
+                settings.db_path,
+                user_id=message.from_user.id,
+                chat_id=message.chat.id,
+                name=meta.get("title") or url_arg,
+                source_type="url",
+                text=text,
+                meta=meta,
+            )
+            chunk_ids = await insert_chunks(
+                settings.db_path,
+                source_id=source_id,
+                chunks=chunks,
+                meta=meta,
+            )
+            vector_store.add_chunks(
+                ids=[str(cid) for cid in chunk_ids],
+                texts=chunks,
+                metadatas=[
+                    {
+                        "source_id": source_id,
+                        "chunk_index": idx + 1,
+                        "source_name": meta.get("title") or url_arg,
+                    }
+                    for idx in range(len(chunks))
+                ],
+            )
+            summary = await _summarize_source(
+                db_path=settings.db_path,
+                source_id=source_id,
+                model=settings.ollama_model,
+                base_url=settings.ollama_base_url,
+            )
+            await _send_long(message, f"Источник сохранен: #{source_id} {meta.get('title') or url_arg}\n\n{summary}")
+        except Exception as exc:
+            await message.answer(f"Ошибка обработки URL: {exc}")
+
     @dp.message(Command("source"))
     async def cmd_source(message: types.Message) -> None:
         url_arg = parse_command_arg(message.text or message.caption or "", "source")
         if url_arg.startswith("http://") or url_arg.startswith("https://"):
-            await message.answer("Скачиваю страницу и строю конспект...")
-            try:
-                text, meta = await fetch_and_extract_url(url_arg)
-                chunks = chunk_text(text)
-                source_id = await insert_source(
-                    settings.db_path,
-                    user_id=message.from_user.id,
-                    chat_id=message.chat.id,
-                    name=meta.get("title") or url_arg,
-                    source_type="url",
-                    text=text,
-                    meta=meta,
-                )
-                chunk_ids = await insert_chunks(
-                    settings.db_path,
-                    source_id=source_id,
-                    chunks=chunks,
-                    meta=meta,
-                )
-                vector_store.add_chunks(
-                    ids=[str(cid) for cid in chunk_ids],
-                    texts=chunks,
-                    metadatas=[
-                        {
-                            "source_id": source_id,
-                            "chunk_index": idx + 1,
-                            "source_name": meta.get("title") or url_arg,
-                        }
-                        for idx in range(len(chunks))
-                    ],
-                )
-                summary = await _summarize_source(
-                    db_path=settings.db_path,
-                    source_id=source_id,
-                    model=settings.ollama_model,
-                    base_url=settings.ollama_base_url,
-                )
-                await _send_long(message, f"Источник сохранен: #{source_id} {meta.get('title') or url_arg}\n\n{summary}")
-            except Exception as exc:
-                await message.answer(f"Ошибка обработки URL: {exc}")
+            await do_source_url(message, url_arg)
             return
         doc_msg = message
         if not doc_msg.document and message.reply_to_message and message.reply_to_message.document:
@@ -283,9 +351,7 @@ async def main() -> None:
         except Exception as exc:
             await message.answer(f"Ошибка обработки источника: {exc}")
 
-    @dp.message(Command("ask"))
-    async def cmd_ask(message: types.Message) -> None:
-        query = parse_command_arg(message.text or "", "ask")
+    async def do_ask(message: types.Message, query: str) -> None:
         if not query:
             await message.answer("Напиши вопрос: /ask <вопрос>")
             return
@@ -326,9 +392,12 @@ async def main() -> None:
         citations = format_citations(used)
         await _send_long(message, f"{answer}\n\nИсточники: {citations}")
 
-    @dp.message(Command("summary"))
-    async def cmd_summary(message: types.Message) -> None:
-        arg = parse_command_arg(message.text or "", "summary")
+    @dp.message(Command("ask"))
+    async def cmd_ask(message: types.Message) -> None:
+        query = parse_command_arg(message.text or "", "ask")
+        await do_ask(message, query)
+
+    async def do_summary(message: types.Message, arg: str) -> None:
         if arg.isdigit():
             source_id = int(arg)
             source = await get_source(settings.db_path, source_id)
@@ -351,9 +420,12 @@ async def main() -> None:
         except LLMError as exc:
             await message.answer(f"Ошибка LLM: {exc}")
 
-    @dp.message(Command("review"))
-    async def cmd_review(message: types.Message) -> None:
-        query = parse_command_arg(message.text or "", "review")
+    @dp.message(Command("summary"))
+    async def cmd_summary(message: types.Message) -> None:
+        arg = parse_command_arg(message.text or "", "summary")
+        await do_summary(message, arg)
+
+    async def do_review(message: types.Message, query: str) -> None:
         if not query:
             await message.answer("Напиши тему: /review <тема>")
             return
@@ -394,6 +466,35 @@ async def main() -> None:
         citations = format_citations(used)
         await _send_long(message, f"{answer}\n\nИсточники: {citations}")
 
+    @dp.message(Command("review"))
+    async def cmd_review(message: types.Message) -> None:
+        query = parse_command_arg(message.text or "", "review")
+        await do_review(message, query)
+
+        @dp.message(F.web_app_data)
+    async def cmd_web_app_data(message: types.Message) -> None:
+        data = message.web_app_data.data or ""
+        try:
+            payload = json.loads(data)
+            cmd = (payload.get("cmd") or "").strip()
+            text = (payload.get("text") or "").strip()
+        except Exception:
+            cmd = ""
+            text = data.strip()
+
+        if cmd == "search":
+            await do_search(message, text)
+        elif cmd == "ask":
+            await do_ask(message, text)
+        elif cmd == "summary":
+            await do_summary(message, text)
+        elif cmd == "review":
+            await do_review(message, text)
+        elif cmd == "sources":
+            await do_sources(message)
+        else:
+            await message.answer("Не понял команду из мини-приложения.")
+
     @dp.message(F.text | F.caption | F.document | F.photo | F.voice | F.audio | F.video)
     async def handle_any(message: types.Message) -> None:
         text = message.text or message.caption or ""
@@ -431,10 +532,103 @@ async def main() -> None:
             raw_json=raw_json,
         )
 
-        await message.answer("Сохранил.")
+        if text and not text.startswith("/"):
+            nat = parse_natural_command(text)
+            if nat:
+                cmd, arg = nat
+                if cmd == "search":
+                    await do_search(message, arg)
+                    return
+                if cmd == "ask":
+                    await do_ask(message, arg)
+                    return
+                if cmd == "summary":
+                    await do_summary(message, arg)
+                    return
+                if cmd == "review":
+                    await do_review(message, arg)
+                    return
+                if cmd == "sources":
+                    await do_sources(message)
+                    return
+                if cmd == "source_url":
+                    await do_source_url(message, arg)
+                    return
+
+        if settings.silent_mode:
+            return
+
+        if is_help_request(text):
+            await message.answer(
+                "Я могу сохранять любую информацию, быстро искать, работать с источниками и отвечать с цитатами.\n"
+                "Команды: /search, /source, /ask, /summary, /review."
+            )
+            return
+
+        if is_question(text) and text:
+            system = (
+                "Ты персональный ассистент-друг. Отвечай на русском кратко и дружелюбно. "
+                "Если вопрос про возможности бота — перечисли ключевые команды. "
+                "Если информации не хватает — задай 1 уточняющий вопрос."
+            )
+            prompt = f"Вопрос пользователя: {text}\nОтвет:"
+            try:
+                answer = await ollama_generate(
+                    model=settings.ollama_model,
+                    prompt=prompt,
+                    system=system,
+                    base_url=settings.ollama_base_url,
+                )
+                await _send_long(message, answer)
+                return
+            except LLMError:
+                pass
+
+        summary = await _summarize_note(text, settings.ollama_model, settings.ollama_base_url)
+        if summary:
+            await _send_long(message, f"Кратко:\n{summary}")
+            return
+
+        if file_meta:
+            brief = _file_brief(file_meta)
+            if brief:
+                await message.answer(f"Принято: {brief}. Если нужно — скажи, что сделать с файлом.")
+                return
+
+        if urls:
+            await message.answer(f"Отметил ссылки: {', '.join(urls[:3])}")
+            return
+
+        if tags:
+            await message.answer(f"Отметил теги: {', '.join(tags[:5])}")
+            return
 
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+    @dp.message(F.web_app_data)
+    async def cmd_web_app_data(message: types.Message) -> None:
+        data = message.web_app_data.data or ""
+        try:
+            import json
+            payload = json.loads(data)
+            cmd = (payload.get("cmd") or "").strip()
+            text = (payload.get("text") or "").strip()
+        except Exception:
+            cmd = ""
+            text = data.strip()
+
+        if cmd == "search":
+            await do_search(message, text)
+        elif cmd == "ask":
+            await do_ask(message, text)
+        elif cmd == "summary":
+            await do_summary(message, text)
+        elif cmd == "review":
+            await do_review(message, text)
+        elif cmd == "sources":
+            await do_sources(message)
+        else:
+            await message.answer("Не понял команду из мини-приложения.")
