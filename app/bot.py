@@ -1,0 +1,440 @@
+import asyncio
+import json
+import logging
+import os
+from typing import Any, Dict, Optional, Tuple, List
+
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.filters import Command
+
+from app.config import load_settings
+from app.db import (
+    init_db,
+    insert_item,
+    search_items,
+    insert_source,
+    insert_chunks,
+    list_sources,
+    load_chunks_for_source,
+    search_chunks,
+    get_source,
+    get_latest_source,
+    get_chunks_by_ids,
+)
+from app.ingest import extract_info, guess_kind
+from app.llm import LLMError, ollama_generate
+from app.retrieval import build_context, format_citations
+from app.sources import extract_text_from_file, chunk_text, is_supported_source, fetch_and_extract_url
+from app.vector_store import VectorStore
+from app.search import format_results
+from app.bot_utils import parse_command_arg, split_long_text
+
+
+def _extract_file_meta(message: types.Message) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {}
+
+    if message.document:
+        doc = message.document
+        meta = {
+            "type": "document",
+            "file_id": doc.file_id,
+            "file_unique_id": doc.file_unique_id,
+            "file_name": doc.file_name,
+            "mime_type": doc.mime_type,
+            "file_size": doc.file_size,
+        }
+    elif message.photo:
+        photo = message.photo[-1]
+        meta = {
+            "type": "photo",
+            "file_id": photo.file_id,
+            "file_unique_id": photo.file_unique_id,
+            "width": photo.width,
+            "height": photo.height,
+            "file_size": photo.file_size,
+        }
+    elif message.voice:
+        v = message.voice
+        meta = {
+            "type": "voice",
+            "file_id": v.file_id,
+            "file_unique_id": v.file_unique_id,
+            "duration": v.duration,
+            "mime_type": v.mime_type,
+            "file_size": v.file_size,
+        }
+    elif message.audio:
+        a = message.audio
+        meta = {
+            "type": "audio",
+            "file_id": a.file_id,
+            "file_unique_id": a.file_unique_id,
+            "duration": a.duration,
+            "title": a.title,
+            "performer": a.performer,
+            "mime_type": a.mime_type,
+            "file_size": a.file_size,
+        }
+    elif message.video:
+        v = message.video
+        meta = {
+            "type": "video",
+            "file_id": v.file_id,
+            "file_unique_id": v.file_unique_id,
+            "duration": v.duration,
+            "width": v.width,
+            "height": v.height,
+            "mime_type": v.mime_type,
+            "file_size": v.file_size,
+        }
+
+    return meta
+
+
+async def _maybe_download_file(bot: Bot, meta: Dict[str, Any], files_dir: str) -> Optional[str]:
+    if not meta:
+        return None
+    file_id = meta.get("file_id")
+    if not file_id:
+        return None
+
+    file_info = await bot.get_file(file_id)
+    os.makedirs(files_dir, exist_ok=True)
+    fname = meta.get("file_name") or f"{meta.get('file_unique_id', 'file')}.{file_info.file_path.split('.')[-1]}"
+    full_path = os.path.join(files_dir, fname)
+    await bot.download_file(file_info.file_path, destination=full_path)
+    return full_path
+
+
+async def _download_document_for_source(bot: Bot, message: types.Message, sources_dir: str) -> Tuple[str, str]:
+    doc = message.document
+    if not doc:
+        raise ValueError("No document in message")
+
+    file_info = await bot.get_file(doc.file_id)
+    os.makedirs(sources_dir, exist_ok=True)
+    filename = doc.file_name or f"{doc.file_unique_id}"
+    full_path = os.path.join(sources_dir, filename)
+    await bot.download_file(file_info.file_path, destination=full_path)
+    return full_path, filename
+
+
+async def _send_long(message: types.Message, text: str) -> None:
+    for part in split_long_text(text, limit=3800):
+        await message.answer(part)
+
+
+async def _summarize_source(
+    *, db_path: str, source_id: int, model: str, base_url: str
+) -> str:
+    chunks = await load_chunks_for_source(db_path, source_id, limit=12)
+    if not chunks:
+        return "Нет текста для конспекта."
+    context, used = build_context(chunks)
+    system = (
+        "Ты помощник-конспектолог. Пиши на русском. "
+        "Используй ТОЛЬКО приведенные фрагменты. "
+        "Дай краткий конспект (5-8 пунктов) и ключевые факты. "
+        "После каждого утверждения ставь цитату вида [S1]."
+    )
+    prompt = f"Фрагменты источника:\n{context}\n\nСделай конспект."
+    answer = await ollama_generate(model=model, prompt=prompt, system=system, base_url=base_url)
+    citations = format_citations(used)
+    return f"{answer}\n\nИсточники: {citations}"
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    settings = load_settings()
+
+    await init_db(settings.db_path)
+
+    bot = Bot(token=settings.bot_token)
+    vector_store = VectorStore(settings.embeddings_dir, settings.embeddings_model)
+    dp = Dispatcher()
+
+    @dp.message(Command("start"))
+    async def cmd_start(message: types.Message) -> None:
+        await message.answer(
+            "Я сохраняю любую информацию и умею быстрый поиск. "
+            "Отправь текст, ссылку, пересланное сообщение или файл. "
+            "Поиск: /search <запрос>. "
+            "Источник: /source с файлом. "
+            "Вопрос: /ask <вопрос>."
+        )
+
+    @dp.message(Command("search"))
+    async def cmd_search(message: types.Message) -> None:
+        query = parse_command_arg(message.text or "", "search")
+        rows = await search_items(settings.db_path, query, limit=10)
+        await message.answer(format_results(rows))
+
+    @dp.message(Command("sources"))
+    async def cmd_sources(message: types.Message) -> None:
+        rows = await list_sources(settings.db_path, message.chat.id, limit=10)
+        if not rows:
+            await message.answer("Пока нет источников.")
+            return
+        lines = []
+        for r in rows:
+            lines.append(f"#{r['id']} {r['name']} ({r['source_type']})")
+        await message.answer("\n".join(lines))
+
+    @dp.message(Command("source"))
+    async def cmd_source(message: types.Message) -> None:
+        url_arg = parse_command_arg(message.text or message.caption or "", "source")
+        if url_arg.startswith("http://") or url_arg.startswith("https://"):
+            await message.answer("Скачиваю страницу и строю конспект...")
+            try:
+                text, meta = await fetch_and_extract_url(url_arg)
+                chunks = chunk_text(text)
+                source_id = await insert_source(
+                    settings.db_path,
+                    user_id=message.from_user.id,
+                    chat_id=message.chat.id,
+                    name=meta.get("title") or url_arg,
+                    source_type="url",
+                    text=text,
+                    meta=meta,
+                )
+                chunk_ids = await insert_chunks(
+                    settings.db_path,
+                    source_id=source_id,
+                    chunks=chunks,
+                    meta=meta,
+                )
+                vector_store.add_chunks(
+                    ids=[str(cid) for cid in chunk_ids],
+                    texts=chunks,
+                    metadatas=[
+                        {
+                            "source_id": source_id,
+                            "chunk_index": idx + 1,
+                            "source_name": meta.get("title") or url_arg,
+                        }
+                        for idx in range(len(chunks))
+                    ],
+                )
+                summary = await _summarize_source(
+                    db_path=settings.db_path,
+                    source_id=source_id,
+                    model=settings.ollama_model,
+                    base_url=settings.ollama_base_url,
+                )
+                await _send_long(message, f"Источник сохранен: #{source_id} {meta.get('title') or url_arg}\n\n{summary}")
+            except Exception as exc:
+                await message.answer(f"Ошибка обработки URL: {exc}")
+            return
+        doc_msg = message
+        if not doc_msg.document and message.reply_to_message and message.reply_to_message.document:
+            doc_msg = message.reply_to_message
+
+        if not doc_msg.document:
+            await message.answer("Пришли файл с подписью /source <название> или ответь /source на сообщение с файлом.")
+            return
+
+        if not doc_msg.document.file_name or not is_supported_source(doc_msg.document.file_name):
+            await message.answer("Поддерживаются PDF, DOCX, TXT, MD, HTML.")
+            return
+
+        source_name = parse_command_arg(message.caption or message.text or "", "source")
+        if not source_name:
+            source_name = doc_msg.document.file_name or "source"
+
+        await message.answer("Сохраняю источник и строю конспект...")
+        try:
+            path, filename = await _download_document_for_source(bot, doc_msg, settings.sources_dir)
+            text, meta = extract_text_from_file(path)
+            chunks = chunk_text(text)
+            source_id = await insert_source(
+                settings.db_path,
+                user_id=message.from_user.id,
+                chat_id=message.chat.id,
+                name=source_name,
+                source_type=os.path.splitext(filename)[1].lower().lstrip("."),
+                text=text,
+                meta=meta,
+            )
+            chunk_ids = await insert_chunks(
+                settings.db_path,
+                source_id=source_id,
+                chunks=chunks,
+                meta=meta,
+            )
+            vector_store.add_chunks(
+                ids=[str(cid) for cid in chunk_ids],
+                texts=chunks,
+                metadatas=[
+                    {
+                        "source_id": source_id,
+                        "chunk_index": idx + 1,
+                        "source_name": source_name,
+                    }
+                    for idx in range(len(chunks))
+                ],
+            )
+            summary = await _summarize_source(
+                db_path=settings.db_path,
+                source_id=source_id,
+                model=settings.ollama_model,
+                base_url=settings.ollama_base_url,
+            )
+            await _send_long(message, f"Источник сохранен: #{source_id} {source_name}\n\n{summary}")
+        except Exception as exc:
+            await message.answer(f"Ошибка обработки источника: {exc}")
+
+    @dp.message(Command("ask"))
+    async def cmd_ask(message: types.Message) -> None:
+        query = parse_command_arg(message.text or "", "ask")
+        if not query:
+            await message.answer("Напиши вопрос: /ask <вопрос>")
+            return
+        fts_chunks = await search_chunks(settings.db_path, query, limit=4)
+        vector_ids = vector_store.query(text=query, k=4)
+        vec_chunks = await get_chunks_by_ids(
+            settings.db_path, [int(i) for i in vector_ids if str(i).isdigit()]
+        )
+        seen = set()
+        chunks = []
+        for ch in fts_chunks + vec_chunks:
+            cid = ch.get("id")
+            if cid in seen:
+                continue
+            seen.add(cid)
+            chunks.append(ch)
+        if not chunks:
+            await message.answer("В источниках ничего не нашел.")
+            return
+        context, used = build_context(chunks)
+        system = (
+            "Ты помощник-аналитик. Отвечай на русском. "
+            "Используй ТОЛЬКО приведенные фрагменты. "
+            "Если ответа нет в фрагментах, скажи 'Не найдено в источниках'. "
+            "Каждое утверждение сопровождай цитатой [S1]."
+        )
+        prompt = f"Фрагменты:\n{context}\n\nВопрос: {query}\nОтвет:"
+        try:
+            answer = await ollama_generate(
+                model=settings.ollama_model,
+                prompt=prompt,
+                system=system,
+                base_url=settings.ollama_base_url,
+            )
+        except LLMError as exc:
+            await message.answer(f"Ошибка LLM: {exc}")
+            return
+        citations = format_citations(used)
+        await _send_long(message, f"{answer}\n\nИсточники: {citations}")
+
+    @dp.message(Command("summary"))
+    async def cmd_summary(message: types.Message) -> None:
+        arg = parse_command_arg(message.text or "", "summary")
+        if arg.isdigit():
+            source_id = int(arg)
+            source = await get_source(settings.db_path, source_id)
+        else:
+            source = await get_latest_source(settings.db_path, message.chat.id)
+            source_id = source.get("id", 0)
+
+        if not source_id:
+            await message.answer("Нет источников для конспекта.")
+            return
+
+        try:
+            summary = await _summarize_source(
+                db_path=settings.db_path,
+                source_id=source_id,
+                model=settings.ollama_model,
+                base_url=settings.ollama_base_url,
+            )
+            await _send_long(message, f"Конспект по источнику #{source_id}:\n\n{summary}")
+        except LLMError as exc:
+            await message.answer(f"Ошибка LLM: {exc}")
+
+    @dp.message(Command("review"))
+    async def cmd_review(message: types.Message) -> None:
+        query = parse_command_arg(message.text or "", "review")
+        if not query:
+            await message.answer("Напиши тему: /review <тема>")
+            return
+        fts_chunks = await search_chunks(settings.db_path, query, limit=5)
+        vector_ids = vector_store.query(text=query, k=5)
+        vec_chunks = await get_chunks_by_ids(
+            settings.db_path, [int(i) for i in vector_ids if str(i).isdigit()]
+        )
+        seen = set()
+        chunks = []
+        for ch in fts_chunks + vec_chunks:
+            cid = ch.get("id")
+            if cid in seen:
+                continue
+            seen.add(cid)
+            chunks.append(ch)
+        if not chunks:
+            await message.answer("В источниках ничего не нашел.")
+            return
+        context, used = build_context(chunks)
+        system = (
+            "Ты помощник-обозреватель. Пиши на русском. "
+            "Используй ТОЛЬКО приведенные фрагменты. "
+            "Сделай тематический обзор на 5-8 пунктов. "
+            "Каждое утверждение сопровождай цитатой [S1]."
+        )
+        prompt = f"Фрагменты:\n{context}\n\nТема: {query}\nОбзор:"
+        try:
+            answer = await ollama_generate(
+                model=settings.ollama_model,
+                prompt=prompt,
+                system=system,
+                base_url=settings.ollama_base_url,
+            )
+        except LLMError as exc:
+            await message.answer(f"Ошибка LLM: {exc}")
+            return
+        citations = format_citations(used)
+        await _send_long(message, f"{answer}\n\nИсточники: {citations}")
+
+    @dp.message(F.text | F.caption | F.document | F.photo | F.voice | F.audio | F.video)
+    async def handle_any(message: types.Message) -> None:
+        text = message.text or message.caption or ""
+        kind = guess_kind(text)
+        urls, tags = extract_info(text)
+        file_meta = _extract_file_meta(message)
+
+        raw_json: Dict[str, Any] = {}
+        try:
+            raw_json = message.model_dump()
+        except Exception:
+            try:
+                raw_json = json.loads(message.model_dump_json())
+            except Exception:
+                raw_json = {}
+
+        if settings.download_files and file_meta:
+            try:
+                saved_path = await _maybe_download_file(bot, file_meta, settings.files_dir)
+                if saved_path:
+                    file_meta["saved_path"] = saved_path
+            except Exception as e:
+                file_meta["download_error"] = str(e)
+
+        await insert_item(
+            settings.db_path,
+            user_id=message.from_user.id,
+            chat_id=message.chat.id,
+            msg_id=message.message_id,
+            kind=kind,
+            text=text,
+            tags=tags,
+            urls=urls,
+            file_meta=file_meta,
+            raw_json=raw_json,
+        )
+
+        await message.answer("Сохранил.")
+
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
