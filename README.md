@@ -1,4 +1,5 @@
 # Telegram Personal Secretary Bot (MVP)
+[![tests](https://github.com/bert1306/chat_bot/actions/workflows/ci.yml/badge.svg)](https://github.com/bert1306/chat_bot/actions/workflows/ci.yml)
 
 Локальный Telegram-бот, который принимает любую неструктурированную информацию, сохраняет ее и обеспечивает быстрый поиск.
 
