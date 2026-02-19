@@ -14,6 +14,7 @@ class Settings:
     embeddings_model: str
     silent_mode: bool
     mini_app_url: str
+    ollama_timeout_s: float
     ollama_base_url: str
     ollama_model: str
 
@@ -44,6 +45,7 @@ def load_settings() -> Settings:
     embeddings_model = os.getenv("EMBEDDINGS_MODEL", "all-MiniLM-L6-v2").strip()
     silent_mode = os.getenv("SILENT_MODE", "0").strip() == "1"
     mini_app_url = os.getenv("MINI_APP_URL", "").strip()
+    ollama_timeout_s = float(os.getenv("OLLAMA_TIMEOUT_S", "120"))
     ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip()
     ollama_model = os.getenv("OLLAMA_MODEL", "llama3.1:8b").strip()
 
@@ -57,6 +59,7 @@ def load_settings() -> Settings:
         embeddings_model=embeddings_model,
         silent_mode=silent_mode,
         mini_app_url=mini_app_url,
+        ollama_timeout_s=ollama_timeout_s,
         ollama_base_url=ollama_base_url,
         ollama_model=ollama_model,
     )

@@ -60,11 +60,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS source_chunks_fts USING fts5(
 );
 """
 
+CREATE_REMINDERS = """
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    due_at TEXT NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+"""
 CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_at);",
     "CREATE INDEX IF NOT EXISTS idx_items_user_chat ON items(user_id, chat_id);",
     "CREATE INDEX IF NOT EXISTS idx_sources_user_chat ON sources(user_id, chat_id);",
     "CREATE INDEX IF NOT EXISTS idx_chunks_source ON source_chunks(source_id);",
+    "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(due_at, sent);",
 ]
 
 
@@ -77,6 +89,7 @@ async def init_db(db_path: str) -> None:
         await db.execute(CREATE_SOURCES)
         await db.execute(CREATE_CHUNKS)
         await db.execute(CREATE_CHUNKS_FTS)
+        await db.execute(CREATE_REMINDERS)
         for stmt in CREATE_INDEXES:
             await db.execute(stmt)
         await db.commit()
@@ -206,21 +219,21 @@ async def list_sources(db_path: str, chat_id: int, limit: int = 10) -> List[Dict
 async def get_source(db_path: str, source_id: int) -> Dict[str, Any]:
     async with aiosqlite.connect(db_path) as db:
         db.row_factory = aiosqlite.Row
-        row = await db.execute_fetchone(
+        rows = await db.execute_fetchall(
             "SELECT * FROM sources WHERE id = ?",
             (source_id,),
         )
-        return dict(row) if row else {}
+        return dict(rows[0]) if rows else {}
 
 
 async def get_latest_source(db_path: str, chat_id: int) -> Dict[str, Any]:
     async with aiosqlite.connect(db_path) as db:
         db.row_factory = aiosqlite.Row
-        row = await db.execute_fetchone(
+        rows = await db.execute_fetchall(
             "SELECT * FROM sources WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
             (chat_id,),
         )
-        return dict(row) if row else {}
+        return dict(rows[0]) if rows else {}
 
 
 async def search_chunks(db_path: str, query: str, limit: int = 6) -> List[Dict[str, Any]]:
@@ -274,3 +287,69 @@ async def load_chunks_for_source(db_path: str, source_id: int, limit: int = 12) 
             (source_id, limit),
         )
         return [dict(r) for r in rows]
+
+
+async def count_files(db_path: str, chat_id: int) -> int:
+    async with aiosqlite.connect(db_path) as db:
+        rows = await db.execute_fetchall(
+            "SELECT COUNT(*) FROM items WHERE chat_id = ? AND file_meta != ''",
+            (chat_id,),
+        )
+        return int(rows[0][0]) if rows else 0
+
+
+async def count_sources(db_path: str, chat_id: int) -> int:
+    async with aiosqlite.connect(db_path) as db:
+        rows = await db.execute_fetchall(
+            "SELECT COUNT(*) FROM sources WHERE chat_id = ?",
+            (chat_id,),
+        )
+        return int(rows[0][0]) if rows else 0
+
+
+async def count_forwarded(db_path: str, chat_id: int) -> int:
+    async with aiosqlite.connect(db_path) as db:
+        rows = await db.execute_fetchall(
+            "SELECT COUNT(*) FROM items WHERE chat_id = ? AND raw_json LIKE '%\"forward_date\"%'",  # simple marker
+            (chat_id,),
+        )
+        return int(rows[0][0]) if rows else 0
+
+
+async def count_items(db_path: str, chat_id: int) -> int:
+    async with aiosqlite.connect(db_path) as db:
+        rows = await db.execute_fetchall(
+            "SELECT COUNT(*) FROM items WHERE chat_id = ?",
+            (chat_id,),
+        )
+        return int(rows[0][0]) if rows else 0
+
+
+async def insert_reminder(db_path: str, *, user_id: int, chat_id: int, text: str, due_at: str) -> int:
+    created_at = datetime.now(timezone.utc).isoformat()
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            "INSERT INTO reminders (user_id, chat_id, text, due_at, sent, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+            (user_id, chat_id, text, due_at, created_at),
+        )
+        await db.commit()
+        return cursor.lastrowid
+
+
+async def fetch_due_reminders(db_path: str, now_iso: str, limit: int = 20) -> List[Dict[str, Any]]:
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        rows = await db.execute_fetchall(
+            "SELECT * FROM reminders WHERE sent = 0 AND due_at <= ? ORDER BY due_at ASC LIMIT ?",
+            (now_iso, limit),
+        )
+        return [dict(r) for r in rows]
+
+
+async def mark_reminder_sent(db_path: str, reminder_id: int) -> None:
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "UPDATE reminders SET sent = 1 WHERE id = ?",
+            (reminder_id,),
+        )
+        await db.commit()

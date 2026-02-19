@@ -5,7 +5,7 @@ import os
 from typing import Any, Dict, Optional, Tuple, List
 
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, MenuButtonWebApp, WebAppInfo
+from aiogram.types import ReplyKeyboardRemove, MenuButtonWebApp, WebAppInfo
 from aiogram.filters import Command
 
 from app.config import load_settings
@@ -21,6 +21,13 @@ from app.db import (
     get_source,
     get_latest_source,
     get_chunks_by_ids,
+    count_files,
+    count_sources,
+    count_forwarded,
+    count_items,
+    insert_reminder,
+    fetch_due_reminders,
+    mark_reminder_sent,
 )
 from app.ingest import extract_info, guess_kind
 from app.llm import LLMError, ollama_generate
@@ -31,6 +38,7 @@ from app.search import format_results
 from app.bot_utils import parse_command_arg, split_long_text
 from app.intent import is_help_request, is_question
 from app.nlp_commands import parse_natural_command
+from app.reminders import parse_relative_reminder
 
 
 def _extract_file_meta(message: types.Message) -> Dict[str, Any]:
@@ -197,28 +205,30 @@ async def main() -> None:
             pass
     vector_store = VectorStore(settings.embeddings_dir, settings.embeddings_model)
     dp = Dispatcher()
+    pending_ask = {}
+    last_intent = {}
+    recent_sources: Dict[int, List[int]] = {}
+
+    async def reminder_loop() -> None:
+        while True:
+            try:
+                from datetime import datetime, timezone
+                now_iso = datetime.now(timezone.utc).isoformat()
+                due = await fetch_due_reminders(settings.db_path, now_iso, limit=10)
+                for r in due:
+                    await bot.send_message(r["chat_id"], f"Напоминание: {r['text']}")
+                    await mark_reminder_sent(settings.db_path, r["id"])
+            except Exception:
+                pass
+            await asyncio.sleep(15)
 
     @dp.message(Command("start"))
     async def cmd_start(message: types.Message) -> None:
-        kb = ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="Старт")]],
-            resize_keyboard=True,
-            one_time_keyboard=True,
-            input_field_placeholder="Нажми Старт",
-        )
         await message.answer(
             "Я сохраняю любую информацию и умею быстрый поиск. "
             "Отправь текст, ссылку, пересланное сообщение или файл. "
-            "Поиск: /search <запрос>. "
-            "Источник: /source с файлом. "
-            "Вопрос: /ask <вопрос>.",
-            reply_markup=kb,
-        )
-
-    @dp.message(F.text == "Старт")
-    async def cmd_start_button(message: types.Message) -> None:
-        await message.answer(
-            "Готов. Можешь отправлять информацию или команды.",
+            "Можно писать обычными фразами: 'поиск ...', 'вопрос ...', 'обзор ...'. "
+            "Источник: отправь файл или напиши 'источник <url>'.",
             reply_markup=ReplyKeyboardRemove(),
         )
 
@@ -240,6 +250,36 @@ async def main() -> None:
         for r in rows:
             lines.append(f"#{r['id']} {r['name']} ({r['source_type']})")
         await message.answer("\n".join(lines))
+
+    async def do_count_files(message: types.Message) -> None:
+        files_count = await count_files(settings.db_path, message.chat.id)
+        sources_count = await count_sources(settings.db_path, message.chat.id)
+        await message.answer(f"Файлов в заметках: {files_count}. Источников: {sources_count}.")
+        last_intent[message.chat.id] = "count_files"
+
+    async def do_count_forwarded(message: types.Message) -> None:
+        forwarded_count = await count_forwarded(settings.db_path, message.chat.id)
+        await message.answer(f"Пересланных сообщений: {forwarded_count}.")
+        last_intent[message.chat.id] = "count_forwarded"
+
+    async def do_count_sources(message: types.Message) -> None:
+        sources_count = await count_sources(settings.db_path, message.chat.id)
+        await message.answer(f"Источников: {sources_count}.")
+        last_intent[message.chat.id] = "count_sources"
+
+    async def do_what_saved(message: types.Message) -> None:
+        items_count = await count_items(settings.db_path, message.chat.id)
+        files_count = await count_files(settings.db_path, message.chat.id)
+        sources_count = await count_sources(settings.db_path, message.chat.id)
+        forwarded_count = await count_forwarded(settings.db_path, message.chat.id)
+        await message.answer(
+            "Сейчас у меня есть:\n"
+            f"- записей: {items_count}\n"
+            f"- файлов: {files_count}\n"
+            f"- источников: {sources_count}\n"
+            f"- пересланных сообщений: {forwarded_count}"
+        )
+        last_intent[message.chat.id] = "what_saved"
 
     @dp.message(Command("sources"))
     async def cmd_sources(message: types.Message) -> None:
@@ -284,6 +324,7 @@ async def main() -> None:
                 base_url=settings.ollama_base_url,
             )
             await _send_long(message, f"Источник сохранен: #{source_id} {meta.get('title') or url_arg}\n\n{summary}")
+            recent_sources[message.chat.id] = [source_id]
         except Exception as exc:
             await message.answer(f"Ошибка обработки URL: {exc}")
 
@@ -348,13 +389,26 @@ async def main() -> None:
                 base_url=settings.ollama_base_url,
             )
             await _send_long(message, f"Источник сохранен: #{source_id} {source_name}\n\n{summary}")
+            recent_sources[message.chat.id] = [source_id]
         except Exception as exc:
             await message.answer(f"Ошибка обработки источника: {exc}")
 
     async def do_ask(message: types.Message, query: str) -> None:
         if not query:
-            await message.answer("Напиши вопрос: /ask <вопрос>")
+            pending_ask[message.chat.id] = True
+            await message.answer("Напиши вопрос одним сообщением.")
             return
+        # Если источников нет — отвечаем честно и предлагаем добавить.
+        sources_count = await count_sources(settings.db_path, message.chat.id)
+        if sources_count == 0:
+            await message.answer(
+                "Пока нет источников, поэтому не могу ответить точно. "
+                "Добавь источник (файл или /source <url>) — и я отвечу с цитатами."
+            )
+            last_intent[message.chat.id] = "ask"
+            return
+        await message.answer("Анализирую, подождите…")
+        await bot.send_chat_action(message.chat.id, "typing")
         fts_chunks = await search_chunks(settings.db_path, query, limit=4)
         vector_ids = vector_store.query(text=query, k=4)
         vec_chunks = await get_chunks_by_ids(
@@ -385,12 +439,67 @@ async def main() -> None:
                 prompt=prompt,
                 system=system,
                 base_url=settings.ollama_base_url,
+                timeout_s=settings.ollama_timeout_s,
             )
         except LLMError as exc:
             await message.answer(f"Ошибка LLM: {exc}")
             return
+        except Exception:
+            await message.answer("Не успел ответить вовремя. Попробуй еще раз или сузить вопрос.")
+            return
         citations = format_citations(used)
         await _send_long(message, f"{answer}\n\nИсточники: {citations}")
+        last_intent[message.chat.id] = "ask"
+
+    async def do_chat(message: types.Message, text: str) -> None:
+        sources_count = await count_sources(settings.db_path, message.chat.id)
+        if sources_count == 0:
+            await message.answer(
+                "Пока нет источников для обсуждения. Пришли файл или ссылку, "
+                "или уточни, что именно обсудить."
+            )
+            return
+        source_ids = recent_sources.get(message.chat.id) or []
+        if not source_ids:
+            source = await get_latest_source(settings.db_path, message.chat.id)
+            source_id = source.get("id", 0)
+            if not source_id:
+                await message.answer("Не нашел последний источник. Пришли материал еще раз.")
+                return
+            source_ids = [source_id]
+        chunks: List[Dict[str, Any]] = []
+        for sid in source_ids[:3]:
+            chunks.extend(await load_chunks_for_source(settings.db_path, sid, limit=6))
+        if not chunks:
+            await message.answer("В выбранных источниках нет текста для обсуждения.")
+            return
+        context, used = build_context(chunks)
+        system = (
+            "Ты персональный ассистент-друг. Отвечай на русском кратко и по делу. "
+            "Используй ТОЛЬКО приведенные фрагменты. "
+            "Если в фрагментах нет ответа, скажи, что не нашел, и задай 1 уточняющий вопрос. "
+            "Каждое утверждение сопровождай цитатой [S1]."
+        )
+        prompt = f"Фрагменты:\n{context}\n\nСообщение пользователя: {text}\nОтвет:"
+        try:
+            await message.answer("Анализирую, подождите…")
+            await bot.send_chat_action(message.chat.id, "typing")
+            answer = await ollama_generate(
+                model=settings.ollama_model,
+                prompt=prompt,
+                system=system,
+                base_url=settings.ollama_base_url,
+                timeout_s=settings.ollama_timeout_s,
+            )
+        except LLMError as exc:
+            await message.answer(f"Ошибка LLM: {exc}")
+            return
+        except Exception:
+            await message.answer("Не успел ответить вовремя. Попробуй еще раз или уточнить запрос.")
+            return
+        citations = format_citations(used)
+        await _send_long(message, f"{answer}\n\nИсточники: {citations}")
+        last_intent[message.chat.id] = "chat"
 
     @dp.message(Command("ask"))
     async def cmd_ask(message: types.Message) -> None:
@@ -471,7 +580,7 @@ async def main() -> None:
         query = parse_command_arg(message.text or "", "review")
         await do_review(message, query)
 
-        @dp.message(F.web_app_data)
+    @dp.message(F.web_app_data)
     async def cmd_web_app_data(message: types.Message) -> None:
         data = message.web_app_data.data or ""
         try:
@@ -492,6 +601,14 @@ async def main() -> None:
             await do_review(message, text)
         elif cmd == "sources":
             await do_sources(message)
+        elif cmd == "count_files":
+            await do_count_files(message)
+        elif cmd == "count_forwarded":
+            await do_count_forwarded(message)
+        elif cmd == "count_sources":
+            await do_count_sources(message)
+        elif cmd == "what_saved":
+            await do_what_saved(message)
         else:
             await message.answer("Не понял команду из мини-приложения.")
 
@@ -532,7 +649,87 @@ async def main() -> None:
             raw_json=raw_json,
         )
 
+        # Напоминания (естественный язык)
+        if text and text.lower().startswith("напомни"):
+            reminder = parse_relative_reminder(text)
+            if reminder:
+                due_at, r_text = reminder
+                await insert_reminder(
+                    settings.db_path,
+                    user_id=message.from_user.id,
+                    chat_id=message.chat.id,
+                    text=r_text,
+                    due_at=due_at.isoformat(),
+                )
+                await message.answer(f"Ок. Напомню через несколько минут: {r_text}")
+                return
+
+        # Авто-ингест поддерживаемых документов как источников
+        if message.document and message.document.file_name and is_supported_source(message.document.file_name):
+            try:
+                path, filename = await _download_document_for_source(bot, message, settings.sources_dir)
+                text_doc, meta = extract_text_from_file(path)
+                chunks = chunk_text(text_doc)
+                source_id = await insert_source(
+                    settings.db_path,
+                    user_id=message.from_user.id,
+                    chat_id=message.chat.id,
+                    name=message.document.file_name,
+                    source_type=os.path.splitext(filename)[1].lower().lstrip("."),
+                    text=text_doc,
+                    meta=meta,
+                )
+                chunk_ids = await insert_chunks(
+                    settings.db_path,
+                    source_id=source_id,
+                    chunks=chunks,
+                    meta=meta,
+                )
+                vector_store.add_chunks(
+                    ids=[str(cid) for cid in chunk_ids],
+                    texts=chunks,
+                    metadatas=[
+                        {
+                            "source_id": source_id,
+                            "chunk_index": idx + 1,
+                            "source_name": message.document.file_name,
+                        }
+                        for idx in range(len(chunks))
+                    ],
+                )
+                recent = recent_sources.get(message.chat.id, [])
+                recent_sources[message.chat.id] = ([source_id] + recent)[:3]
+                summary = await _summarize_source(
+                    db_path=settings.db_path,
+                    source_id=source_id,
+                    model=settings.ollama_model,
+                    base_url=settings.ollama_base_url,
+                )
+                await _send_long(message, f"Источник сохранен: #{source_id} {message.document.file_name}\n\n{summary}")
+                return
+            except Exception as exc:
+                await message.answer(f"Ошибка обработки источника: {exc}")
+                return
+
         if text and not text.startswith("/"):
+            if pending_ask.pop(message.chat.id, False):
+                nat = parse_natural_command(text)
+                if nat:
+                    cmd, arg = nat
+                    if cmd == "count_files":
+                        await do_count_files(message)
+                        return
+                    if cmd == "count_forwarded":
+                        await do_count_forwarded(message)
+                        return
+                    if cmd == "count_sources":
+                        await do_count_sources(message)
+                        return
+                    if cmd == "what_saved":
+                        await do_what_saved(message)
+                        return
+                await do_ask(message, text)
+                return
             nat = parse_natural_command(text)
             if nat:
                 cmd, arg = nat
@@ -554,9 +751,56 @@ async def main() -> None:
                 if cmd == "source_url":
                     await do_source_url(message, arg)
                     return
+                if cmd == "count_files":
+                    await do_count_files(message)
+                    return
+                if cmd == "count_forwarded":
+                    await do_count_forwarded(message)
+                    return
+                if cmd == "count_sources":
+                    await do_count_sources(message)
+                    return
+                if cmd == "what_saved":
+                    await do_what_saved(message)
+                    return
+                if cmd == "chat_recent":
+                    await do_chat(message, text)
+                    return
 
-        if settings.silent_mode:
-            return
+            last = last_intent.get(message.chat.id)
+            if last in {"count_files", "count_forwarded", "count_sources", "ask"} and text.lower().startswith("а "):
+                nat = parse_natural_command(text)
+                if nat:
+                    cmd, arg = nat
+                    if cmd == "count_files":
+                        await do_count_files(message)
+                        return
+                    if cmd == "count_forwarded":
+                        await do_count_forwarded(message)
+                        return
+                    if cmd == "count_sources":
+                        await do_count_sources(message)
+                        return
+                    if cmd == "what_saved":
+                        await do_what_saved(message)
+                        return
+                if last == "ask":
+                    await do_ask(message, text)
+                    return
+            if last in {"count_files", "count_forwarded", "count_sources"}:
+                if "файл" in text.lower():
+                    await do_count_files(message)
+                    return
+                if "переслан" in text.lower():
+                    await do_count_forwarded(message)
+                    return
+                if "источник" in text.lower():
+                    await do_count_sources(message)
+                    return
+
+            if recent_sources.get(message.chat.id):
+                await do_chat(message, text)
+                return
 
         if is_help_request(text):
             await message.answer(
@@ -565,29 +809,33 @@ async def main() -> None:
             )
             return
 
-        if is_question(text) and text:
-            system = (
-                "Ты персональный ассистент-друг. Отвечай на русском кратко и дружелюбно. "
-                "Если вопрос про возможности бота — перечисли ключевые команды. "
-                "Если информации не хватает — задай 1 уточняющий вопрос."
-            )
-            prompt = f"Вопрос пользователя: {text}\nОтвет:"
-            try:
-                answer = await ollama_generate(
-                    model=settings.ollama_model,
-                    prompt=prompt,
-                    system=system,
-                    base_url=settings.ollama_base_url,
-                )
-                await _send_long(message, answer)
-                return
-            except LLMError:
-                pass
-
-        summary = await _summarize_note(text, settings.ollama_model, settings.ollama_base_url)
-        if summary:
-            await _send_long(message, f"Кратко:\n{summary}")
+        if settings.silent_mode and not recent_sources.get(message.chat.id) and not is_question(text):
             return
+
+        if is_question(text) and text:
+            nat = parse_natural_command(text)
+            if nat:
+                cmd, arg = nat
+                if cmd == "count_files":
+                    await do_count_files(message)
+                    return
+                if cmd == "count_forwarded":
+                    await do_count_forwarded(message)
+                    return
+                if cmd == "count_sources":
+                    await do_count_sources(message)
+                    return
+                if cmd == "what_saved":
+                    await do_what_saved(message)
+                    return
+            await do_chat(message, text)
+            return
+
+        if not recent_sources.get(message.chat.id):
+            summary = await _summarize_note(text, settings.ollama_model, settings.ollama_base_url)
+            if summary:
+                await _send_long(message, f"Кратко:\n{summary}")
+                return
 
         if file_meta:
             brief = _file_brief(file_meta)
@@ -603,32 +851,11 @@ async def main() -> None:
             await message.answer(f"Отметил теги: {', '.join(tags[:5])}")
             return
 
+        await do_chat(message, text)
+
+    asyncio.create_task(reminder_loop())
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-    @dp.message(F.web_app_data)
-    async def cmd_web_app_data(message: types.Message) -> None:
-        data = message.web_app_data.data or ""
-        try:
-            import json
-            payload = json.loads(data)
-            cmd = (payload.get("cmd") or "").strip()
-            text = (payload.get("text") or "").strip()
-        except Exception:
-            cmd = ""
-            text = data.strip()
-
-        if cmd == "search":
-            await do_search(message, text)
-        elif cmd == "ask":
-            await do_ask(message, text)
-        elif cmd == "summary":
-            await do_summary(message, text)
-        elif cmd == "review":
-            await do_review(message, text)
-        elif cmd == "sources":
-            await do_sources(message)
-        else:
-            await message.answer("Не понял команду из мини-приложения.")
