@@ -1,7 +1,8 @@
 import json
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+import hashlib
 
 import aiosqlite
 
@@ -74,10 +75,24 @@ CREATE TABLE IF NOT EXISTS reminders (
 CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_at);",
     "CREATE INDEX IF NOT EXISTS idx_items_user_chat ON items(user_id, chat_id);",
+    "CREATE INDEX IF NOT EXISTS idx_items_hash ON items(chat_id, hash);",
     "CREATE INDEX IF NOT EXISTS idx_sources_user_chat ON sources(user_id, chat_id);",
+    "CREATE INDEX IF NOT EXISTS idx_sources_hash ON sources(chat_id, hash);",
     "CREATE INDEX IF NOT EXISTS idx_chunks_source ON source_chunks(source_id);",
     "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(due_at, sent);",
 ]
+
+
+async def _ensure_column(db: aiosqlite.Connection, table: str, column: str, col_type: str) -> None:
+    rows = await db.execute_fetchall(f"PRAGMA table_info({table})")
+    cols = {r[1] for r in rows}
+    if column not in cols:
+        await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+
+
+def _hash_payload(payload: Dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 async def init_db(db_path: str) -> None:
@@ -90,6 +105,8 @@ async def init_db(db_path: str) -> None:
         await db.execute(CREATE_CHUNKS)
         await db.execute(CREATE_CHUNKS_FTS)
         await db.execute(CREATE_REMINDERS)
+        await _ensure_column(db, "items", "hash", "TEXT")
+        await _ensure_column(db, "sources", "hash", "TEXT")
         for stmt in CREATE_INDEXES:
             await db.execute(stmt)
         await db.commit()
@@ -113,14 +130,29 @@ async def insert_item(
     urls_str = ",".join(urls) if urls else ""
     file_meta_str = json.dumps(file_meta, ensure_ascii=False) if file_meta else ""
     raw_json_str = json.dumps(raw_json, ensure_ascii=False) if raw_json else ""
+    file_uid = (file_meta or {}).get("file_unique_id") or (file_meta or {}).get("file_id")
+    payload = {
+        "kind": kind,
+        "text": text or "",
+        "tags": tags,
+        "urls": urls,
+        "file_uid": file_uid or "",
+    }
+    item_hash = _hash_payload(payload)
 
     async with aiosqlite.connect(db_path) as db:
+        existing = await db.execute_fetchall(
+            "SELECT id FROM items WHERE chat_id = ? AND hash = ? LIMIT 1",
+            (chat_id, item_hash),
+        )
+        if existing:
+            return int(existing[0][0])
         cursor = await db.execute(
             """
-            INSERT INTO items (user_id, chat_id, msg_id, kind, text, tags, urls, file_meta, raw_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO items (user_id, chat_id, msg_id, kind, text, tags, urls, file_meta, raw_json, created_at, hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, chat_id, msg_id, kind, text, tags_str, urls_str, file_meta_str, raw_json_str, created_at),
+            (user_id, chat_id, msg_id, kind, text, tags_str, urls_str, file_meta_str, raw_json_str, created_at, item_hash),
         )
         item_id = cursor.lastrowid
         await db.execute(
@@ -162,20 +194,27 @@ async def insert_source(
     source_type: str,
     text: str,
     meta: Dict[str, Any],
-) -> int:
+) -> tuple[int, bool]:
     created_at = datetime.now(timezone.utc).isoformat()
     meta_str = json.dumps(meta, ensure_ascii=False) if meta else ""
+    source_hash = _hash_payload({"text": text or "", "name": name or ""})
 
     async with aiosqlite.connect(db_path) as db:
+        existing = await db.execute_fetchall(
+            "SELECT id FROM sources WHERE chat_id = ? AND hash = ? LIMIT 1",
+            (chat_id, source_hash),
+        )
+        if existing:
+            return int(existing[0][0]), False
         cursor = await db.execute(
             """
-            INSERT INTO sources (user_id, chat_id, name, source_type, text, meta, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO sources (user_id, chat_id, name, source_type, text, meta, created_at, hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, chat_id, name, source_type, text, meta_str, created_at),
+            (user_id, chat_id, name, source_type, text, meta_str, created_at, source_hash),
         )
         await db.commit()
-        return cursor.lastrowid
+        return cursor.lastrowid, True
 
 
 async def insert_chunks(
@@ -249,9 +288,19 @@ async def search_chunks(db_path: str, query: str, limit: int = 6) -> List[Dict[s
             ORDER BY bm25(source_chunks_fts)
             LIMIT ?
             """,
-            (query, limit),
+            (_escape_fts_query(query), limit),
         )
         return [dict(r) for r in rows]
+
+
+def _escape_fts_query(query: str) -> str:
+    if not query:
+        return ""
+    # Replace characters that break FTS5 query syntax
+    bad = [",", ":", ";", "!", "?", "(", ")", "[", "]", "{", "}", "\"", "'"]
+    for ch in bad:
+        query = query.replace(ch, " ")
+    return " ".join(query.split())
 
 
 async def get_chunks_by_ids(db_path: str, ids: List[int]) -> List[Dict[str, Any]]:

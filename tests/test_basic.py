@@ -76,7 +76,7 @@ def test_db_roundtrip():
         rows = run(search_items(db_path, "hello", limit=5))
         assert rows
 
-        source_id = run(
+        source_id, _ = run(
             insert_source(
                 db_path,
                 user_id=1,

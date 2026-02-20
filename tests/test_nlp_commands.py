@@ -43,3 +43,8 @@ def test_parse_natural_command_count_sources():
 def test_parse_natural_command_chat_recent():
     assert parse_natural_command("о чем там?") == ("chat_recent", "")
     assert parse_natural_command("что в этих документах") == ("chat_recent", "")
+
+
+def test_parse_natural_command_dump_text():
+    assert parse_natural_command("выгрузи текст из источников") == ("dump_text", "")
+    assert parse_natural_command("покажи текст, как в источнике") == ("dump_original", "")

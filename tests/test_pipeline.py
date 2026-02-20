@@ -19,7 +19,7 @@ def run(coro):
 
 
 def _setup_source(db_path: str):
-    source_id = run(
+    source_id, _ = run(
         insert_source(
             db_path,
             user_id=1,

@@ -39,6 +39,7 @@ from app.bot_utils import parse_command_arg, split_long_text
 from app.intent import is_help_request, is_question
 from app.nlp_commands import parse_natural_command
 from app.reminders import parse_relative_reminder
+import re
 
 
 def _extract_file_meta(message: types.Message) -> Dict[str, Any]:
@@ -281,6 +282,83 @@ async def main() -> None:
         )
         last_intent[message.chat.id] = "what_saved"
 
+    async def _get_scope_source_ids(chat_id: int) -> List[int]:
+        if recent_sources.get(chat_id):
+            return recent_sources.get(chat_id, [])[:3]
+        rows = await list_sources(settings.db_path, chat_id, limit=3)
+        return [r["id"] for r in rows]
+
+    async def do_dump_text(message: types.Message, original: bool = False) -> None:
+        ids = await _get_scope_source_ids(message.chat.id)
+        if not ids:
+            await message.answer("Нет источников для выгрузки.")
+            return
+        for sid in ids:
+            src = await get_source(settings.db_path, sid)
+            name = src.get("name") or f"#{sid}"
+            await message.answer(f"Обрабатываю источник: {name}")
+            if original:
+                text_src = (src.get("text") or "").strip()
+                if not text_src:
+                    await message.answer(f"{name}: пустой текст.")
+                    continue
+                excerpt = text_src[:1500]
+                await _send_long(message, f"Оригинал ({name}):\n{excerpt}")
+            else:
+                chunks = await load_chunks_for_source(settings.db_path, sid, limit=10)
+                if not chunks:
+                    await message.answer(f"{name}: нет текста для краткого вывода.")
+                    continue
+                context, used = build_context(chunks)
+                # ограничим контекст
+                context = context[:6000]
+                system = (
+                    "Ты помощник-аналитик. Пиши на русском. "
+                    "Если текст небольшой и есть разделы/подтемы, дай суть каждого раздела отдельным абзацем. "
+                    "Если текст большой и разделов нет, сделай агрегированный ответ одним абзацем. "
+                    "В ответе должны быть факты и ключевая информация, на которую стоит обратить внимание. "
+                    "Если есть цифры — сохрани их. "
+                    "Каждое утверждение сопровождай цитатой [S1]."
+                )
+                prompt = f"Фрагменты:\n{context}\n\nСделай вывод на русском."
+                try:
+                    await message.answer("Анализирую, подождите…")
+                    await bot.send_chat_action(message.chat.id, "typing")
+                    answer = None
+                    for _ in range(2):
+                        try:
+                            answer = await asyncio.wait_for(
+                                ollama_generate(
+                                    model=settings.ollama_model,
+                                    prompt=prompt,
+                                    system=system,
+                                    base_url=settings.ollama_base_url,
+                                    timeout_s=settings.ollama_timeout_s,
+                                ),
+                                timeout=settings.ollama_timeout_s,
+                            )
+                            if answer:
+                                break
+                        except LLMError:
+                            continue
+                        except asyncio.TimeoutError:
+                            continue
+                    if not answer:
+                        raise LLMError("LLM не ответил на запрос.")
+                    citations = format_citations(used)
+                    await _send_long(message, f"{name}:\n{answer}\n\nИсточники: {citations}")
+                except LLMError as exc:
+                    msg = str(exc).strip() or "LLM не ответил на запрос."
+                    # Фолбэк: короткий оригинал
+                    text_src = (src.get("text") or "").strip()
+                    if text_src:
+                        excerpt = text_src[:1200]
+                        await _send_long(message, f"{name}: ошибка LLM: {msg}\n\nКусок оригинала:\n{excerpt}")
+                    else:
+                        await message.answer(f"{name}: ошибка LLM: {msg}")
+                except Exception:
+                    await message.answer(f"{name}: не успел обработать источник. Попробуй позже.")
+
     @dp.message(Command("sources"))
     async def cmd_sources(message: types.Message) -> None:
         await do_sources(message)
@@ -290,7 +368,7 @@ async def main() -> None:
         try:
             text, meta = await fetch_and_extract_url(url_arg)
             chunks = chunk_text(text)
-            source_id = await insert_source(
+            source_id, created = await insert_source(
                 settings.db_path,
                 user_id=message.from_user.id,
                 chat_id=message.chat.id,
@@ -299,31 +377,32 @@ async def main() -> None:
                 text=text,
                 meta=meta,
             )
-            chunk_ids = await insert_chunks(
-                settings.db_path,
-                source_id=source_id,
-                chunks=chunks,
-                meta=meta,
-            )
-            vector_store.add_chunks(
-                ids=[str(cid) for cid in chunk_ids],
-                texts=chunks,
-                metadatas=[
-                    {
-                        "source_id": source_id,
-                        "chunk_index": idx + 1,
-                        "source_name": meta.get("title") or url_arg,
-                    }
-                    for idx in range(len(chunks))
-                ],
-            )
-            summary = await _summarize_source(
-                db_path=settings.db_path,
-                source_id=source_id,
-                model=settings.ollama_model,
-                base_url=settings.ollama_base_url,
-            )
-            await _send_long(message, f"Источник сохранен: #{source_id} {meta.get('title') or url_arg}\n\n{summary}")
+            if created:
+                chunk_ids = await insert_chunks(
+                    settings.db_path,
+                    source_id=source_id,
+                    chunks=chunks,
+                    meta=meta,
+                )
+                vector_store.add_chunks(
+                    ids=[str(cid) for cid in chunk_ids],
+                    texts=chunks,
+                    metadatas=[
+                        {
+                            "source_id": source_id,
+                            "chunk_index": idx + 1,
+                            "source_name": meta.get("title") or url_arg,
+                        }
+                        for idx in range(len(chunks))
+                    ],
+                )
+                summary = await _summarize_source(
+                    db_path=settings.db_path,
+                    source_id=source_id,
+                    model=settings.ollama_model,
+                    base_url=settings.ollama_base_url,
+                )
+                await _send_long(message, f"Источник сохранен: #{source_id} {meta.get('title') or url_arg}\n\n{summary}")
             recent_sources[message.chat.id] = [source_id]
         except Exception as exc:
             await message.answer(f"Ошибка обработки URL: {exc}")
@@ -355,7 +434,7 @@ async def main() -> None:
             path, filename = await _download_document_for_source(bot, doc_msg, settings.sources_dir)
             text, meta = extract_text_from_file(path)
             chunks = chunk_text(text)
-            source_id = await insert_source(
+            source_id, created = await insert_source(
                 settings.db_path,
                 user_id=message.from_user.id,
                 chat_id=message.chat.id,
@@ -364,31 +443,32 @@ async def main() -> None:
                 text=text,
                 meta=meta,
             )
-            chunk_ids = await insert_chunks(
-                settings.db_path,
-                source_id=source_id,
-                chunks=chunks,
-                meta=meta,
-            )
-            vector_store.add_chunks(
-                ids=[str(cid) for cid in chunk_ids],
-                texts=chunks,
-                metadatas=[
-                    {
-                        "source_id": source_id,
-                        "chunk_index": idx + 1,
-                        "source_name": source_name,
-                    }
-                    for idx in range(len(chunks))
-                ],
-            )
-            summary = await _summarize_source(
-                db_path=settings.db_path,
-                source_id=source_id,
-                model=settings.ollama_model,
-                base_url=settings.ollama_base_url,
-            )
-            await _send_long(message, f"Источник сохранен: #{source_id} {source_name}\n\n{summary}")
+            if created:
+                chunk_ids = await insert_chunks(
+                    settings.db_path,
+                    source_id=source_id,
+                    chunks=chunks,
+                    meta=meta,
+                )
+                vector_store.add_chunks(
+                    ids=[str(cid) for cid in chunk_ids],
+                    texts=chunks,
+                    metadatas=[
+                        {
+                            "source_id": source_id,
+                            "chunk_index": idx + 1,
+                            "source_name": source_name,
+                        }
+                        for idx in range(len(chunks))
+                    ],
+                )
+                summary = await _summarize_source(
+                    db_path=settings.db_path,
+                    source_id=source_id,
+                    model=settings.ollama_model,
+                    base_url=settings.ollama_base_url,
+                )
+                await _send_long(message, f"Источник сохранен: #{source_id} {source_name}\n\n{summary}")
             recent_sources[message.chat.id] = [source_id]
         except Exception as exc:
             await message.answer(f"Ошибка обработки источника: {exc}")
@@ -430,6 +510,8 @@ async def main() -> None:
             "Ты помощник-аналитик. Отвечай на русском. "
             "Используй ТОЛЬКО приведенные фрагменты. "
             "Если ответа нет в фрагментах, скажи 'Не найдено в источниках'. "
+            "Если в тексте есть и процент, и абсолютное число — упомяни оба. "
+            "Если есть только процент — скажи, что абсолютное число не указано в источнике. "
             "Каждое утверждение сопровождай цитатой [S1]."
         )
         prompt = f"Фрагменты:\n{context}\n\nВопрос: {query}\nОтвет:"
@@ -459,37 +541,64 @@ async def main() -> None:
                 "или уточни, что именно обсудить."
             )
             return
-        source_ids = recent_sources.get(message.chat.id) or []
-        if not source_ids:
-            source = await get_latest_source(settings.db_path, message.chat.id)
-            source_id = source.get("id", 0)
-            if not source_id:
-                await message.answer("Не нашел последний источник. Пришли материал еще раз.")
-                return
-            source_ids = [source_id]
-        chunks: List[Dict[str, Any]] = []
-        for sid in source_ids[:3]:
-            chunks.extend(await load_chunks_for_source(settings.db_path, sid, limit=6))
+        # Scope selection
+        scope_ids: List[int] = []
+        m = re.search(r"(источник|source)\s*#?(\d+)", text.lower())
+        if m:
+            scope_ids = [int(m.group(2))]
+        elif "только последние" in text.lower() or "только последний" in text.lower():
+            scope_ids = (recent_sources.get(message.chat.id) or [])[:3]
+        elif "по всем данным" in text.lower() or "по всей базе" in text.lower():
+            scope_ids = []
+        elif recent_sources.get(message.chat.id) and (
+            "по этим" in text.lower()
+            or "этих" in text.lower()
+            or "эти" in text.lower()
+            or last_intent.get(message.chat.id) == "sources_added"
+        ):
+            scope_ids = (recent_sources.get(message.chat.id) or [])[:3]
+
+        fts_chunks = await search_chunks(settings.db_path, text, limit=6)
+        vector_ids = vector_store.query(text=text, k=8)
+        vec_chunks = await get_chunks_by_ids(
+            settings.db_path, [int(i) for i in vector_ids if str(i).isdigit()]
+        )
+        seen = set()
+        chunks = []
+        for ch in fts_chunks + vec_chunks:
+            cid = ch.get("id")
+            if cid in seen:
+                continue
+            if scope_ids and ch.get("source_id") not in scope_ids:
+                continue
+            seen.add(cid)
+            chunks.append(ch)
         if not chunks:
-            await message.answer("В выбранных источниках нет текста для обсуждения.")
+            await message.answer("В данных нет ответа. Уточни вопрос или добавь новые источники.")
             return
         context, used = build_context(chunks)
+        context = context[:8000]
         system = (
             "Ты персональный ассистент-друг. Отвечай на русском кратко и по делу. "
             "Используй ТОЛЬКО приведенные фрагменты. "
             "Если в фрагментах нет ответа, скажи, что не нашел, и задай 1 уточняющий вопрос. "
+            "Если в тексте есть и процент, и абсолютное число — упомяни оба. "
+            "Если есть только процент — скажи, что абсолютное число не указано в источнике. "
             "Каждое утверждение сопровождай цитатой [S1]."
         )
         prompt = f"Фрагменты:\n{context}\n\nСообщение пользователя: {text}\nОтвет:"
         try:
             await message.answer("Анализирую, подождите…")
             await bot.send_chat_action(message.chat.id, "typing")
-            answer = await ollama_generate(
-                model=settings.ollama_model,
-                prompt=prompt,
-                system=system,
-                base_url=settings.ollama_base_url,
-                timeout_s=settings.ollama_timeout_s,
+            answer = await asyncio.wait_for(
+                ollama_generate(
+                    model=settings.ollama_model,
+                    prompt=prompt,
+                    system=system,
+                    base_url=settings.ollama_base_url,
+                    timeout_s=settings.ollama_timeout_s,
+                ),
+                timeout=settings.ollama_timeout_s,
             )
         except LLMError as exc:
             await message.answer(f"Ошибка LLM: {exc}")
@@ -609,6 +718,10 @@ async def main() -> None:
             await do_count_sources(message)
         elif cmd == "what_saved":
             await do_what_saved(message)
+        elif cmd == "dump_text":
+            await do_dump_text(message, original=False)
+        elif cmd == "dump_original":
+            await do_dump_text(message, original=True)
         else:
             await message.answer("Не понял команду из мини-приложения.")
 
@@ -621,7 +734,7 @@ async def main() -> None:
 
         raw_json: Dict[str, Any] = {}
         try:
-            raw_json = message.model_dump()
+            raw_json = message.model_dump(mode="json")
         except Exception:
             try:
                 raw_json = json.loads(message.model_dump_json())
@@ -664,13 +777,69 @@ async def main() -> None:
                 await message.answer(f"Ок. Напомню через несколько минут: {r_text}")
                 return
 
+        # Авто-ингест ссылок как источников
+        if urls:
+            await message.answer("Собираю информацию из ссылок, подождите…")
+            await bot.send_chat_action(message.chat.id, "typing")
+            new_sources = []
+            already = 0
+            for url in urls[:5]:
+                try:
+                    text_url, meta = await fetch_and_extract_url(url)
+                    chunks = chunk_text(text_url)
+                    source_id, created = await insert_source(
+                        settings.db_path,
+                        user_id=message.from_user.id,
+                        chat_id=message.chat.id,
+                        name=meta.get("title") or url,
+                        source_type="url",
+                        text=text_url,
+                        meta=meta,
+                    )
+                    if created:
+                        chunk_ids = await insert_chunks(
+                            settings.db_path,
+                            source_id=source_id,
+                            chunks=chunks,
+                            meta=meta,
+                        )
+                        vector_store.add_chunks(
+                            ids=[str(cid) for cid in chunk_ids],
+                            texts=chunks,
+                            metadatas=[
+                                {
+                                    "source_id": source_id,
+                                    "chunk_index": idx + 1,
+                                    "source_name": meta.get("title") or url,
+                                }
+                                for idx in range(len(chunks))
+                            ],
+                        )
+                        new_sources.append(source_id)
+                    else:
+                        already += 1
+                except Exception:
+                    continue
+            if new_sources:
+                recent = recent_sources.get(message.chat.id, [])
+                recent_sources[message.chat.id] = (new_sources + recent)[:3]
+                last_intent[message.chat.id] = "sources_added"
+                msg = "Готово. Можем обсуждать эти материалы."
+                if already:
+                    msg += f" Уже были обработаны: {already}."
+                await message.answer(msg)
+                return
+            if already:
+                await message.answer(f"Эти ссылки уже были обработаны: {already}.")
+                return
+
         # Авто-ингест поддерживаемых документов как источников
         if message.document and message.document.file_name and is_supported_source(message.document.file_name):
             try:
                 path, filename = await _download_document_for_source(bot, message, settings.sources_dir)
                 text_doc, meta = extract_text_from_file(path)
                 chunks = chunk_text(text_doc)
-                source_id = await insert_source(
+                source_id, created = await insert_source(
                     settings.db_path,
                     user_id=message.from_user.id,
                     chat_id=message.chat.id,
@@ -679,33 +848,37 @@ async def main() -> None:
                     text=text_doc,
                     meta=meta,
                 )
-                chunk_ids = await insert_chunks(
-                    settings.db_path,
-                    source_id=source_id,
-                    chunks=chunks,
-                    meta=meta,
-                )
-                vector_store.add_chunks(
-                    ids=[str(cid) for cid in chunk_ids],
-                    texts=chunks,
-                    metadatas=[
-                        {
-                            "source_id": source_id,
-                            "chunk_index": idx + 1,
-                            "source_name": message.document.file_name,
-                        }
-                        for idx in range(len(chunks))
-                    ],
-                )
+                if created:
+                    chunk_ids = await insert_chunks(
+                        settings.db_path,
+                        source_id=source_id,
+                        chunks=chunks,
+                        meta=meta,
+                    )
+                    vector_store.add_chunks(
+                        ids=[str(cid) for cid in chunk_ids],
+                        texts=chunks,
+                        metadatas=[
+                            {
+                                "source_id": source_id,
+                                "chunk_index": idx + 1,
+                                "source_name": message.document.file_name,
+                            }
+                            for idx in range(len(chunks))
+                        ],
+                    )
                 recent = recent_sources.get(message.chat.id, [])
                 recent_sources[message.chat.id] = ([source_id] + recent)[:3]
-                summary = await _summarize_source(
-                    db_path=settings.db_path,
-                    source_id=source_id,
-                    model=settings.ollama_model,
-                    base_url=settings.ollama_base_url,
-                )
-                await _send_long(message, f"Источник сохранен: #{source_id} {message.document.file_name}\n\n{summary}")
+                if created:
+                    summary = await _summarize_source(
+                        db_path=settings.db_path,
+                        source_id=source_id,
+                        model=settings.ollama_model,
+                        base_url=settings.ollama_base_url,
+                    )
+                    await _send_long(message, f"Источник сохранен: #{source_id} {message.document.file_name}\n\n{summary}")
+                else:
+                    await message.answer("Этот файл уже был обработан. Можем обсуждать его.")
                 return
             except Exception as exc:
                 await message.answer(f"Ошибка обработки источника: {exc}")
@@ -727,6 +900,12 @@ async def main() -> None:
                         return
                     if cmd == "what_saved":
                         await do_what_saved(message)
+                        return
+                    if cmd == "dump_text":
+                        await do_dump_text(message, original=False)
+                        return
+                    if cmd == "dump_original":
+                        await do_dump_text(message, original=True)
                         return
                 await do_ask(message, text)
                 return
@@ -763,6 +942,12 @@ async def main() -> None:
                 if cmd == "what_saved":
                     await do_what_saved(message)
                     return
+                if cmd == "dump_text":
+                    await do_dump_text(message, original=False)
+                    return
+                if cmd == "dump_original":
+                    await do_dump_text(message, original=True)
+                    return
                 if cmd == "chat_recent":
                     await do_chat(message, text)
                     return
@@ -783,6 +968,12 @@ async def main() -> None:
                         return
                     if cmd == "what_saved":
                         await do_what_saved(message)
+                        return
+                    if cmd == "dump_text":
+                        await do_dump_text(message, original=False)
+                        return
+                    if cmd == "dump_original":
+                        await do_dump_text(message, original=True)
                         return
                 if last == "ask":
                     await do_ask(message, text)
@@ -828,6 +1019,17 @@ async def main() -> None:
                 if cmd == "what_saved":
                     await do_what_saved(message)
                     return
+                if cmd == "dump_text":
+                    await do_dump_text(message, original=False)
+                    return
+                if cmd == "dump_original":
+                    await do_dump_text(message, original=True)
+                    return
+            await do_chat(message, text)
+            return
+
+        # поддержка цепочки вопросов
+        if last_intent.get(message.chat.id) in {"chat", "ask"} and text:
             await do_chat(message, text)
             return
 

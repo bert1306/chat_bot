@@ -9,6 +9,8 @@ SOURCES_RE = re.compile(r"^(источники|sources)$", re.IGNORECASE)
 SOURCE_URL_RE = re.compile(r"^(источник|ссылка|добавь\s+ссылку|добавь\s+источник)\s+(https?://\S+)$", re.IGNORECASE)
 CHAT_RECENT_RE = re.compile(r"^(о\s+чем\s+там\??|что\s+в\s+(этих|этом)\s+документ(ах|е)\??|что\s+в\s+них\??)$", re.IGNORECASE)
 WHAT_SAVED_RE = re.compile(r"^(что\s+у\s+тебя\s+уже\s+сохранено\??|что\s+сохранено\??|что\s+уже\s+есть\??)$", re.IGNORECASE)
+DUMP_TEXT_RE = re.compile(r"^(выгрузи\s+текст|покажи\s+текст|текст\s+из\s+источников|покажи\s+содержание)\b.*$", re.IGNORECASE)
+DUMP_ORIG_RE = re.compile(r"\b(оригинал|цитат[ауы]|как\s+в\s+источнике)\b", re.IGNORECASE)
 COUNT_FILES_RE = re.compile(r"^сколько\s+файлов\b.*$|^файлов\s+сколько\b.*$", re.IGNORECASE)
 COUNT_FORWARDED_RE = re.compile(r"^сколько\s+пересланных\b.*$|^пересланных\s+сколько\b.*$|^переслано\s+сообщений\b.*$", re.IGNORECASE)
 COUNT_SOURCES_RE = re.compile(r"^сколько\s+источников\b.*$|^источников\s+сколько\b.*$", re.IGNORECASE)
@@ -51,6 +53,12 @@ def parse_natural_command(text: str) -> Optional[Tuple[str, str]]:
     m = WHAT_SAVED_RE.match(t)
     if m:
         return "what_saved", ""
+
+    m = DUMP_TEXT_RE.match(t)
+    if m:
+        if DUMP_ORIG_RE.search(t):
+            return "dump_original", ""
+        return "dump_text", ""
 
     m = COUNT_FILES_RE.match(t)
     if m:
